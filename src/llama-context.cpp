@@ -348,8 +348,9 @@ llama_context::llama_context(
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
     cparams.kv_q4_ls       = params.kv_q4_ls;
 
-    if (cparams.kv_q4_ls && params.type_k != GGML_TYPE_Q4_0 && params.type_v != GGML_TYPE_Q4_0) {
-        LLAMA_LOG_WARN("%s: the q4_0 KV writer is enabled, but neither cache is q4_0\n", __func__);
+    if (cparams.kv_q4_ls && params.type_k != GGML_TYPE_Q4_0 && params.type_v != GGML_TYPE_Q4_0 &&
+        params.type_k != GGML_TYPE_Q4_1 && params.type_v != GGML_TYPE_Q4_1) {
+        LLAMA_LOG_WARN("%s: the fitted-step KV writer is enabled, but neither cache is q4_0 or q4_1\n", __func__);
     }
 
     // the Hy4 flash pools gather their members from a single KV stream

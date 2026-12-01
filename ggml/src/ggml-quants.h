@@ -19,6 +19,8 @@ GGML_API void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * 
 GGML_API void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q4_0_ls(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q4_0_ls_ex(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k, bool keep_stock);
+GGML_API void quantize_row_q4_1_fit(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_q4_1_fit_ex(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k, bool keep_stock);
 GGML_API void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, block_q5_1 * GGML_RESTRICT y, int64_t k);

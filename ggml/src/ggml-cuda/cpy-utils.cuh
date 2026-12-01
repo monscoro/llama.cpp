@@ -167,6 +167,114 @@ static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, blo
     }
 }
 
+// Same block layout as q4_1, with the scale and the offset fitted to the block.
+// Quantize, solve (d, m) by least squares on the codes, repeat, and keep the best candidate.
+static __device__ float quantize_block_f32_q4_1_fit(const float * __restrict__ x, float d, float m, uint8_t * __restrict__ qc) {
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+    float sse = 0.0f;
+
+    for (int j = 0; j < QK4_1; ++j) {
+        const float v = (x[j] - m)*id + 0.5f;
+        const int   q = v > 15.0f ? 15 : (v > 0.0f ? __float2int_rz(v) : 0);
+
+        qc[j] = (uint8_t) q;
+
+        const float e = m + d*(float) q - x[j];
+        sse += e*e;
+    }
+
+    return sse;
+}
+
+// Fitted-step q4_1 writer.
+// The stock block uses the min/max range; here the scale and the offset are fitted to the codes the block receives.
+// The stock block is kept as a candidate.
+template<bool keep_stock>
+static __device__ void quantize_f32_q4_1_fit_block(const float * __restrict__ x, block_q4_1 * __restrict__ y) {
+    float vmin = FLT_MAX;
+    float vmax = -FLT_MAX;
+
+    for (int j = 0; j < QK4_1; ++j) {
+        const float v = x[j];
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+    }
+
+    // the reader uses the fp16 scale and offset, so fit and compare at fp16 precision
+    float d = __half2float(__float2half_rn((vmax - vmin) / ((1 << 4) - 1)));
+    float m = __half2float(__float2half_rn(vmin));
+
+    uint8_t qc[QK4_1];
+    uint8_t qc_best[QK4_1];
+
+    float d_best   = d;
+    float m_best   = m;
+    float sse_best = FLT_MAX;
+
+    for (int iter = 0; iter < 4; ++iter) {
+        const float sse = quantize_block_f32_q4_1_fit(x, d, m, qc);
+        if ((iter > 0 || keep_stock) && sse < sse_best) {
+            sse_best = sse;
+            d_best   = d;
+            m_best   = m;
+            for (int j = 0; j < QK4_1; ++j) {
+                qc_best[j] = qc[j];
+            }
+        }
+
+        float mq = 0.0f;
+        float mx = 0.0f;
+        for (int j = 0; j < QK4_1; ++j) {
+            mq += (float) qc[j];
+            mx += x[j];
+        }
+        mq /= QK4_1;
+        mx /= QK4_1;
+
+        float cov = 0.0f;
+        float var = 0.0f;
+        for (int j = 0; j < QK4_1; ++j) {
+            const float t = (float) qc[j] - mq;
+            cov += t*(x[j] - mx);
+            var += t*t;
+        }
+
+        if (var <= 0.0f) {
+            break;
+        }
+
+        const float d_ls = cov/var;
+        const float m_ls = mx - d_ls*mq;
+        if (!(d_ls > 0.0f) || d_ls != d_ls || m_ls != m_ls) {
+            break;
+        }
+
+        const float d_next = __half2float(__float2half_rn(d_ls));
+        const float m_next = __half2float(__float2half_rn(m_ls));
+        if (d_next == d && m_next == m) {
+            break;
+        }
+
+        d = d_next;
+        m = m_next;
+    }
+
+    // no candidate accepted, fall back to the last fit
+    if (sse_best == FLT_MAX) {
+        quantize_block_f32_q4_1_fit(x, d, m, qc_best);
+        d_best = d;
+        m_best = m;
+    }
+
+    y->dm.x = d_best;
+    y->dm.y = m_best;
+
+    for (int j = 0; j < QK4_1/2; ++j) {
+        y->qs[j] = qc_best[j] | (qc_best[j + QK4_1/2] << 4);
+    }
+}
+
 static __device__ void quantize_f32_q5_0_block(const float * __restrict__ x, block_q5_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
@@ -297,6 +405,14 @@ static __device__ void cpy_blck_f32_q4_0_ls_nostock(const char * cxi, char * cds
 
 static __device__ void cpy_blck_f32_q4_1(const char * cxi, char * cdsti) {
     quantize_f32_q4_1_block((const float *)cxi, (block_q4_1 *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_q4_1_fit(const char * cxi, char * cdsti) {
+    quantize_f32_q4_1_fit_block<true>((const float *)cxi, (block_q4_1 *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_q4_1_fit_nostock(const char * cxi, char * cdsti) {
+    quantize_f32_q4_1_fit_block<false>((const float *)cxi, (block_q4_1 *)cdsti);
 }
 
 static __device__ void cpy_blck_f32_q5_0(const char * cxi, char * cdsti) {
