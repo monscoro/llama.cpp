@@ -16416,6 +16416,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // q4_0 KV row writes: stock max-value scale vs the fitted-step writer
+    for (bool q4_0_ls : {false, true}) {
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64,
+            {4096, 256, 1, 1}, {1, 1}, 256, false, q4_0_ls));
+    }
+
 
     return test_cases;
 }
