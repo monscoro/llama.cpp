@@ -1,8 +1,9 @@
 // Tests for the fitted-step q4_0 row writer (KV cache quantization).
 //
-// The writer keeps the q4_0 block layout and only refits the block scale with one
-// least-squares pass. The test checks that the block layout is unchanged, that the
-// writer is deterministic, and that it never loses accuracy against q4_0.
+// The writer keeps the q4_0 block layout and refits the block scale until it settles,
+// then keeps the candidate with the smallest error. The test checks that the block
+// layout is unchanged, that the writer is deterministic, and that it never loses
+// accuracy against stock q4_0, block by block.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -152,6 +153,11 @@ int main(void) {
     double sse_ref_kind[6] = {0};
     double sse_ls_kind[6]  = {0};
 
+    // how often the max-value candidate beats the fit only, i.e. whether it is worth keeping
+    int64_t n_nostock_worse = 0;
+    int64_t n_blocks        = 0;
+    double  sse_nostock_extra = 0.0;
+
     for (int kind = 0; kind < 6; ++kind) {
         for (int i = 0; i < n_blocks_per_kind; ++i) {
             float x[QK4_0];
@@ -160,10 +166,12 @@ int main(void) {
             block_q4_0 y_ref;
             block_q4_0 y_ls;
             block_q4_0 y_ls2;
+            block_q4_0 y_ns;
 
             quantize_row_q4_0_ref(x, &y_ref, QK4_0);
             quantize_row_q4_0_ls (x, &y_ls,  QK4_0);
             quantize_row_q4_0_ls (x, &y_ls2, QK4_0);
+            quantize_row_q4_0_ls_ex(x, &y_ns, QK4_0, false);
 
             // deterministic and layout-identical to q4_0
             if (y_ls.d != y_ls2.d || memcmp(y_ls.qs, y_ls2.qs, sizeof(y_ls.qs)) != 0) {
@@ -178,9 +186,9 @@ int main(void) {
             const double e_ref = block_sse(x, &y_ref);
             const double e_ls  = block_sse(x, &y_ls);
 
-            // the fp16 scale rounds both arms; allow a tiny per-block regression,
-            // the fitted step still has to win over the whole corpus
-            if (e_ls > 1.002*e_ref + 1e-9) {
+            // the writer keeps the max-value scale as a candidate and picks the smallest
+            // error, so a block can never get worse than stock
+            if (e_ls > 1.000001*e_ref + 1e-12) {
                 printf("FAIL: ls sse %.9f > ref sse %.9f (kind %d, block %d)\n", e_ls, e_ref, kind, i);
                 return 1;
             }
@@ -189,6 +197,13 @@ int main(void) {
             sse_ls  += e_ls;
             sse_ref_kind[kind] += e_ref;
             sse_ls_kind[kind]  += e_ls;
+
+            const double e_ns = block_sse(x, &y_ns);
+            n_blocks++;
+            if (e_ns > e_ref) {
+                n_nostock_worse++;
+                sse_nostock_extra += e_ns - e_ref;
+            }
         }
 
         const double g = sse_ref_kind[kind] > 0.0 ? 100.0*(sse_ref_kind[kind] - sse_ls_kind[kind])/sse_ref_kind[kind] : 0.0;
@@ -198,6 +213,8 @@ int main(void) {
     const double gain = sse_ref > 0.0 ? 100.0*(sse_ref - sse_ls)/sse_ref : 0.0;
     printf("q4_0      sse = %.6f\n", sse_ref);
     printf("q4_0 ls   sse = %.6f (%.2f%% lower)\n", sse_ls, gain);
+    printf("no stock candidate: %" PRId64 " of %" PRId64 " blocks worse than q4_0, extra sse %.6f\n",
+        n_nostock_worse, n_blocks, sse_nostock_extra);
 
     // the refit must be a real improvement over large block counts
     if (!(sse_ls < sse_ref)) {

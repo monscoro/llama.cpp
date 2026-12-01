@@ -144,9 +144,32 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
     }
 }
 
-// Same block layout as q4_0, but the scale is fitted to the block: one least-squares pass
-// refits the max-value scale to the codes it produced. No zero point, no extra bytes.
-void quantize_row_q4_0_ls(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
+// Refit the q4_0 scale on a block: quantize, fit the scale to the codes, repeat
+// until the scale stops moving, and keep the fit with the smallest error. Each
+// candidate is a valid q4_0 block, so the reader stays untouched.
+static float quantize_block_q4_0_ls(const float * xb, float d, uint8_t * qc) {
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+    float sse = 0.0f;
+
+    for (int j = 0; j < QK4_0; j++) {
+        const float v = xb[j]*id + 8.5f;
+        const int   q = v > 15.0f ? 15 : (v > 0.0f ? (int) v : 0);
+
+        qc[j] = (uint8_t) q;
+
+        const float e = d*((float) q - 8.0f) - xb[j];
+        sse += e*e;
+    }
+
+    return sse;
+}
+
+// Same block layout as q4_0, with the scale fitted to the block. The fit starts at the
+// max-value scale and is repeated on its own codes until it settles, then the candidate
+// with the smallest error wins. With keep_stock the max-value scale competes too, so the
+// result is never worse than the max-value scale.
+void quantize_row_q4_0_ls_ex(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k, bool keep_stock) {
     static const int qk = QK4_0;
 
     assert(k % qk == 0);
@@ -169,47 +192,72 @@ void quantize_row_q4_0_ls(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTR
             }
         }
 
-        float d = mval / -8.0f;
+        // the reader uses the fp16 scale, so fit and compare at fp16 precision
+        float d = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(mval / -8.0f));
 
         uint8_t qc[QK4_0];
+        uint8_t qc_best[QK4_0];
 
-        // second pass re-quantizes with the fitted scale
-        for (int pass = 0; pass < 2; pass++) {
-            const float id = d != 0.0f ? 1.0f/d : 0.0f;
+        float d_best   = d;
+        float sse_best = FLT_MAX;
+
+        for (int iter = 0; iter < 4; iter++) {
+            const float sse = quantize_block_q4_0_ls(xb, d, qc);
+            if ((iter > 0 || keep_stock) && sse < sse_best) {
+                sse_best = sse;
+                d_best   = d;
+                memcpy(qc_best, qc, qk);
+            }
 
             float num = 0.0f;
             float den = 0.0f;
 
             for (int j = 0; j < qk; j++) {
-                const float v = xb[j]*id + 8.5f;
-                const int   q = v > 15.0f ? 15 : (v > 0.0f ? (int) v : 0);
-
-                qc[j] = (uint8_t) q;
-
-                const float l = (float) q - 8.0f;
+                const float l = (float) qc[j] - 8.0f;
                 num += l * xb[j];
                 den += l * l;
             }
 
-            if (pass == 1 || den <= 0.0f) {
+            if (den <= 0.0f) {
                 break;
             }
 
             const float d_ls = num / den;
             // d_ls == d_ls rejects NaN blocks
-            if (d_ls != 0.0f && d_ls == d_ls && (d_ls < 0.0f) == (d < 0.0f)) {
-                d = d_ls;
-            } else {
+            if (d_ls == 0.0f || d_ls != d_ls || (d_ls < 0.0f) != (d < 0.0f)) {
                 break;
             }
+
+            const float d_next = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(d_ls));
+            if (d_next == d) {
+                break;
+            }
+
+            d = d_next;
         }
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        // no candidate accepted, fall back to the last scale
+        if (sse_best == FLT_MAX) {
+            quantize_block_q4_0_ls(xb, d, qc_best);
+            d_best = d;
+        }
+
+        y[i].d = GGML_FP32_TO_FP16(d_best);
 
         for (int j = 0; j < qk/2; ++j) {
-            y[i].qs[j] = qc[j] | (qc[j + qk/2] << 4);
+            y[i].qs[j] = qc_best[j] | (qc_best[j + qk/2] << 4);
         }
     }
+}
+
+// GGML_Q4_0_LS_STOCK=0 drops the max-value candidate
+void quantize_row_q4_0_ls(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
+    static int keep_stock = -1;
+    if (keep_stock < 0) {
+        keep_stock = getenv("GGML_Q4_0_LS_STOCK") == NULL;
+    }
+
+    quantize_row_q4_0_ls_ex(x, y, k, keep_stock != 0);
 }
 
 void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k) {
