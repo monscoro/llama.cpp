@@ -202,6 +202,19 @@ quantized and `head_dim % 64 == 0`. The rotation happens before the cache
 write, so the writer sees rotated rows. Nothing in Stage 1 depends on that;
 the writer works on any 32-value block.
 
+### Known gaps
+
+- The pooled indexer keys of the k-pool models (glm5-next, qwen4exp) are
+  written by `kpool_access::scatter_pooled` without the flag, so those rows
+  keep stock q4_0 while the per-token rows use the fitted writer. Fixing it
+  needs the flag carried through `llama_memory_hybrid_idx_context`; there is
+  no test model for it in this setup, so it is deferred and documented.
+- `llama-bench` has its own argument parser and cannot enable the option, so
+  throughput A/B needs a patched build or `llama-perplexity`. The perf numbers
+  in this document were taken with a local one-line patch to
+  `llama-bench` that sets `cparams.kv_q4_ls` from an environment variable; the
+  patch is not part of the branch.
+
 ## Stage 2: sliding hot window (`q4u32w`)
 
 Design draft. Configurable with `--kv-window W`, `W` a multiple of 32, `0`
@@ -296,8 +309,12 @@ one batch, reserve `n_ctx * n_vocab` floats for them. At 128K with a 248320
 vocabulary that is 121 GiB reserved plus 61 GiB of actual logits plus 30 GiB of
 base log-probs, which only runs while swapping. The tool now compares each
 batch right after decoding it and reads only that batch of base log-probs, so
-the run stays within a few GB. The numbers are unchanged: a q4_0 run at 16K
-gives bit-identical KLD with both versions.
+the run stays within a few GB. The reference run that writes the log-probs file
+uses the same per-batch path, which matters for vocabularies above 250k: at
+128K it used to reserve 137 GiB and then need another 68 GiB for the uint16
+copy, and now it stays at about 1 GB. The numbers are unchanged: a q4_0 run at
+16K gives bit-identical KLD with both versions, and a generated logits file is
+byte-identical (SHA256).
 
 Throughput:
 
@@ -321,10 +338,20 @@ Peak VRAM during the run (MiB, maximum of the pp and tg runs):
 
 q4u32 matches q4_0 to the MiB, which is the expected outcome of keeping the
 18-byte layout. At 128K f16 saves 2888 MiB over q4_0 and q8_0 saves 1860 MiB.
-The fitted writer costs about 0.5 % of prefill throughput. Token generation is
-about 1 % lower at 4K (85.6 vs 86.5 t/s, mean of two 5-repetition runs) and
-indistinguishable at 32K and 128K, where the per-step write is a smaller share
-of the step.
+
+Writer cost, measured three ways:
+
+- `test-backend-ops perf -o SET_ROWS` (f32 to q4_0, 4 MiB of rows, RX 9060 XT):
+  25.2 microseconds with the stock writer, 45.1 with the fitted one.
+- End-to-end prefill on the GPU: three alternating A/B rounds at 4096 give
+  4211 t/s for q4_0 and 4203 t/s for q4u32 (-0.2 %), while the rounds drift by
+  0.7 %, so the writer is below the noise.
+- CPU prefill, two rounds: 813 vs 799 t/s at 512 and 828 vs 814 t/s at 4096,
+  a consistent -1.7 %.
+
+Token generation is about 1 % lower at 4K (85.6 vs 86.5 t/s, mean of two
+5-repetition runs) and indistinguishable at 32K and 128K, where the per-step
+write is a smaller share of the step.
 
 q4_1 needs 20-byte blocks and therefore 11 % more KV: 128 MiB more at 128K on
 this model. Its prefill is about 1 % slower than q4_0 and its decode is
@@ -395,3 +422,85 @@ but q4u32 keeps a lighter tail everywhere, at 16K by a factor of two, and it
 does so with 11 % less cache. The natural next step is the same fit for q4_1,
 solving for the scale and the offset together; that would give q4_1-class
 representation at q4_1 size with the tail of a fitted block.
+
+### Second model: Ministral 3 8B
+
+`mistral3`, 34 layers, 8 KV heads, head dim 128, dense attention, Q4_K_M
+weights, same corpus and hardware. Every layer has a KV cache, so the cache is
+136 KiB per token in f16 and the quantized cache saves much more memory than on
+the hybrid 4B.
+
+Quality (KLD against f16 KV):
+
+| ctx | config | mean KLD | median | 99.9 % | ES 99 % | ES 99.9 % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 16K, 4 chunks | q8_0 | 0.000360 | 0.000173 | 0.0104 | 0.0074 | 0.0324 |
+| 16K, 4 chunks | q4_1 | 0.004049 | 0.002037 | 0.1001 | 0.0741 | 0.3168 |
+| 16K, 4 chunks | q4_0 | 0.004705 | 0.002443 | 0.1250 | 0.0805 | 0.3050 |
+| 16K, 4 chunks | q4u32 | 0.004447 | 0.002291 | 0.1097 | 0.0792 | 0.3184 |
+| 32K | q8_0 | 0.000569 | 0.000295 | 0.0154 | 0.0111 | 0.0506 |
+| 32K | q4_1 | 0.004183 | 0.002336 | 0.0916 | 0.0636 | 0.2044 |
+| 32K | q4_0 | 0.005151 | 0.002769 | 0.1549 | 0.0918 | 0.3669 |
+| 32K | q4u32 | 0.004548 | 0.002556 | 0.1082 | 0.0674 | 0.2481 |
+| 64K | q8_0 | 0.001652 | 0.000774 | 0.0520 | 0.0412 | 0.2291 |
+| 64K | q4_1 | 0.005447 | 0.002985 | 0.1428 | 0.0970 | 0.4505 |
+| 64K | q4_0 | 0.005874 | 0.003345 | 0.1359 | 0.0898 | 0.3142 |
+| 64K | q4u32 | 0.005278 | 0.003071 | 0.1125 | 0.0730 | 0.2259 |
+
+q4u32 is better than q4_0 on the mean at every context (-5.5 %, -11.7 %,
+-10.1 %) and on the 99.9 % quantile at all three (-12 %, -30 %, -17 %). ES99.9
+moves -32 % and -28 % at 32K/64K and +4.4 % at 16K, which is within the noise
+of 33 tail values. A single 16K chunk had shown +17 % on ES99.9 with only nine
+values; that is why the four-chunk run is used here.
+
+q4_1 is the interesting comparison on this model. With its zero point it beats
+q4u32 at 16K and 32K (mean 0.00418 vs 0.00455 and ES99.9 0.204 vs 0.248 at
+32K), for 11 % more cache. At 64K the order flips: q4_1 mean 0.00545, 99.9 %
+0.1428 and ES99.9 0.4505, while q4u32 stays at 0.00528, 0.1125 and 0.2259.
+The q4_1 tail degrades sharply with context on this model, which is exactly the
+kind of effect the expected shortfall is there to catch.
+
+Speed and peak VRAM at 64K: f16 13402 MiB, q8_0 9915 MiB, q4_0 and q4u32
+7727 MiB. Prefill 899 vs 901 t/s and decode 21.3 vs 21.1 t/s (q4_0 vs q4u32);
+at 32K prefill is 1316 vs 1314 t/s and decode 31.3 vs 31.0 t/s. Token
+generation is 1.0-1.5 % lower than stock q4_0, prefill is within noise.
+
+The max-value candidate A/B repeats the Qwen result: dropping it changes the
+mean by -2.2 %, +3.1 % and -0.2 % at 16K/32K/64K and the tail in both
+directions, all within noise, so the default keeps it.
+
+### Limits of the criterion
+
+The candidates are compared by the squared error of the 32 values in the block.
+That is not what attention sees: a fitted step can clip a large key component,
+lower the element error and still change the q.k dot product. Models with
+attention sinks, QK-normalized keys or soft-capped logits react more strongly
+to such a change. The max-value candidate bounds the element error, not the
+attention error, so a lower SSE does not prove a lower KLD. ES99.9 is the
+metric that detects it, and it needs enough positions to be stable: a single
+16K chunk showed the tail moving the other way while the four-chunk run of the
+same context did not.
+
+The second model was first attempted with Gemma 4 12B. Both local GGUFs give
+PPL 253 and 785 on wikitext with f16 KV, with no q4_0 involved, and the base
+PPL does not match the PPL recomputed from the saved log-probs, which points at
+inf/NaN logits. Those files cannot serve as a reference, so no conclusion
+about the writer can be drawn from them.
+
+### Mean centering
+
+q4_0 has no field for a block mean, so centering the values would need a
+q4_1-style offset (2 more bytes per 32 values). To see whether that is worth
+it, the CPU writer was instrumented for one 32K run on Qwen3.5-4B (16.7 M
+blocks, single-threaded):
+
+```
+dc_rms / ac_rms        = 0.175
+blocks with |mu| > d/2 = 38.8 %
+SSE with a free offset = 0.945 x current SSE   (5.5 % gain)
+```
+
+So a mean term would add more SSE gain (5.5 %) than the refit itself (3.85 %),
+but it cannot be stored in the 18-byte block and costs 11 % more cache if
+stored, which is exactly q4_1. The interesting version is the joint fit of
+scale and offset for q4_1, not a change to q4_0.
