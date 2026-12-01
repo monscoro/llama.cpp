@@ -87,7 +87,7 @@ static bool test_set_rows_flag(void) {
 
     for (int64_t r = 0; r < n_rows; ++r) {
         const float * row = (const float *) ((const char *) src->data + r*src->nb[1]);
-        quantize_row_q4_0_ls (row, &ref_ls [r*n_embd/QK4_0], n_embd);
+        quantize_row_q4_0_ls_ex(row, &ref_ls [r*n_embd/QK4_0], n_embd, true);
         quantize_row_q4_0_ref(row, &ref_std[r*n_embd/QK4_0], n_embd);
     }
 
@@ -145,6 +145,60 @@ static bool test_set_rows_flag(void) {
     return true;
 }
 
+// The K-shift writes the cache with ggml_cpy; the flag must select the same writer there.
+static bool test_cpy_flag(void) {
+    const int64_t n_embd = QK4_0*2;
+    const int64_t n_rows = 8;
+
+    ggml_init_params ip = { 16*1024*1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) {
+        printf("FAIL: ggml_init\n");
+        return false;
+    }
+
+    ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_rows);
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, n_rows);
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        float * row = (float *) ((char *) src->data + r*src->nb[1]);
+        for (int64_t j = 0; j < n_embd; ++j) {
+            row[j] = (2.0f*rng_f32() - 1.0f)*(1.0f + 0.2f*(float) r);
+        }
+    }
+
+    std::vector<block_q4_0> ref(n_rows*n_embd/QK4_0);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const float * row = (const float *) ((const char *) src->data + r*src->nb[1]);
+        quantize_row_q4_0_ls_ex(row, &ref[r*n_embd/QK4_0], n_embd, true);
+    }
+
+    ggml_tensor * out = ggml_cpy(ctx, src, dst);
+    out->flags |= GGML_TENSOR_FLAG_Q4_0_LS;
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    if (ggml_graph_compute_with_ctx(ctx, gf, 2) != GGML_STATUS_SUCCESS) {
+        printf("FAIL: graph compute (cpy)\n");
+        ggml_free(ctx);
+        return false;
+    }
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const block_q4_0 * got = (const block_q4_0 *) ((const char *) dst->data + r*dst->nb[1]);
+        if (memcmp(got, &ref[r*n_embd/QK4_0], ggml_row_size(GGML_TYPE_Q4_0, n_embd)) != 0) {
+            printf("FAIL: cpy does not match the fitted writer (row %" PRId64 ")\n", r);
+            ggml_free(ctx);
+            return false;
+        }
+    }
+
+    printf("cpy: flag selects the fitted-step writer\n");
+
+    ggml_free(ctx);
+    return true;
+}
+
 int main(void) {
     const int n_blocks_per_kind = 4096;
 
@@ -169,8 +223,8 @@ int main(void) {
             block_q4_0 y_ns;
 
             quantize_row_q4_0_ref(x, &y_ref, QK4_0);
-            quantize_row_q4_0_ls (x, &y_ls,  QK4_0);
-            quantize_row_q4_0_ls (x, &y_ls2, QK4_0);
+            quantize_row_q4_0_ls_ex(x, &y_ls,  QK4_0, true);
+            quantize_row_q4_0_ls_ex(x, &y_ls2, QK4_0, true);
             quantize_row_q4_0_ls_ex(x, &y_ns, QK4_0, false);
 
             // deterministic and layout-identical to q4_0
@@ -223,6 +277,10 @@ int main(void) {
     }
 
     if (!test_set_rows_flag()) {
+        return 1;
+    }
+
+    if (!test_cpy_flag()) {
         return 1;
     }
 
