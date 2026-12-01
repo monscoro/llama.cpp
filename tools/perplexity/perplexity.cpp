@@ -1938,6 +1938,15 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         size_t ip = size_t(p); p -= ip;
         return (1 - p)*values[ip] + p*values[std::min(ip+1, values.size()-1)];
     };
+    // mean of the worst (1 - fraction) share of the values, values sorted ascending
+    auto expected_shortfall = [] (const std::vector<float> & values, float fraction) {
+        const size_t n_tail = std::max<size_t>(1, (size_t) std::ceil((1.0f - fraction)*values.size()));
+        double sum = 0.0;
+        for (size_t i = values.size() - n_tail; i < values.size(); ++i) {
+            sum += values[i];
+        }
+        return (float) (sum/n_tail);
+    };
 
     LOG("Maximum KLD: %10.6f\n", kld_values.back());
     LOG("99.9%%   KLD: %10.6f\n", percentile(kld_values, 0.999f));
@@ -1950,6 +1959,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     LOG(" 1.0%%   KLD: %10.6f\n", percentile(kld_values, 0.010f));
     LOG(" 0.1%%   KLD: %10.6f\n", percentile(kld_values, 0.001f));
     LOG("Minimum KLD: %10.6f\n", kld_values.front());
+    LOG("ES 99.9%% KLD: %10.6f\n", expected_shortfall(kld_values, 0.999f));
+    LOG("ES 99.0%% KLD: %10.6f\n", expected_shortfall(kld_values, 0.990f));
 
     LOG("\n");
 
