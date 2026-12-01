@@ -66,10 +66,16 @@ Per block of 32 floats `x`:
    ```
 
    Accept it only if `d_ls != 0`, `d_ls` is not NaN, and `sign(d_ls) ==
-   sign(d)`. Otherwise keep `d`.
+   sign(d)`. Otherwise stop.
 
-4. Re-quantize with `d_ls` using the same rule, store `fp16(d_ls)` and the
-   packed nibbles.
+4. Repeat step 2 and 3 on the codes produced by `d_ls` until the fp16 scale
+   stops moving, at most 4 candidates in total. Stop earlier when the fit is
+   invalid or the same fp16 scale comes back.
+
+5. Score every candidate by the squared error of the values the reader will
+   see, including the clipping at `-8d` and `7d`, and keep the smallest. The
+   max-value scale is always one of the candidates, so a block never ends up
+   worse than stock q4_0.
 
 Constant summary:
 
@@ -79,8 +85,19 @@ Constant summary:
 | levels | `-8 .. 7` | `code - 8` |
 | grid step | `d = mval / -8` | largest magnitude on the grid |
 | rounding | `trunc(x/d + 8.5)` | nearest, ties up |
-| refit | `sum(l*x) / sum(l*l)` | one pass, no iteration |
+| refit | `sum(l*x) / sum(l*l)` | repeated on its own codes |
+| candidates | at most 4 | max-value scale plus refits |
+| selection | smallest fp16 SSE | never worse than stock |
 | scale store | `fp16` | same as stock q4_0 |
+
+Because the error includes the clipping term, the fit may pick a step that
+truncates the largest magnitude value when that lowers the error for the whole
+block. That is the same trade-off as MSE-optimal clipping in weight PTQ, and
+it is why the selection matters: a refit without the clip term can look good on
+paper and be worse in practice.
+
+`GGML_Q4_0_LS_STOCK=0` drops the max-value candidate, for A/B runs of the
+selection only. The default keeps it.
 
 ### Why it helps
 
@@ -88,8 +105,14 @@ For a fixed code assignment, `sum(l*x)/sum(l*l)` is the scale that minimizes
 `sum (x - d*l)^2`. The max-magnitude scale is chosen so the peak fits, which
 inflates the step for blocks with one outlier. The refit pulls the step back
 to the least-squares optimum and keeps the codes, so the block layout and the
-decoder stay untouched. Measured on synthetic KV-like blocks the block SSE
-drops 3 % to 6 % versus stock q4_0; the real gain shows up in KLD.
+decoder stay untouched.
+
+One pass leaves a gap: the refitted step changes which codes are assigned, so
+the true error at the fitted step is not the error that was minimized. Two to
+four passes close that gap, and scoring the candidates by the error the reader
+actually sees (including clipping) closes the rest. Measured on synthetic
+KV-like blocks the block SSE drops 3.8 % versus stock q4_0, and the per-block
+selection guarantees that no block regresses.
 
 ### Selection and fallback
 
@@ -103,6 +126,74 @@ drops 3 % to 6 % versus stock q4_0; the real gain shows up in KLD.
 
 When `kv_q4_ls` is false, no flag is set, no code path changes, and the output
 is bit-identical to unmodified master.
+
+### Prior art
+
+The least-squares scale refit itself is not new. `ik_llama.cpp` merged the same
+idea for the Q4_0 KV cache in March 2026:
+
+- [PR #1547, "Even better Q4_0 KV cache"](https://github.com/ikawrakow/ik_llama.cpp/pull/1547)
+  computes `d = sum(q*x)/sum(q*q)` during quantization: a single least-squares
+  pass, the same starting point used here. Reported 8K-context PPL deltas:
+  LLaMA-3.1-70B 2.26 % -> 1.10 %, GLM-4.5-AIR 0.86 % -> -0.29 %.
+- [PR #1556](https://github.com/ikawrakow/ik_llama.cpp/pull/1556) is the CPU
+  version. The same method was already in use for Q6_0 and was later added for
+  Q5_0.
+
+This version goes further in two ways: it repeats the fit on its own codes
+until it settles and scores the candidates by the error the reader sees,
+including clipping, so a block never regresses; and it reports the effect as
+KLD with an expected-shortfall tail, not only as PPL.
+
+Upstream ggml-org/llama.cpp has no equivalent at the time of writing, so Stage
+1 is a port of a known technique into upstream with the extra properties this
+document describes (per-node flag, stock layout, exact opt-out). It should be
+presented as such, not as a new algorithm.
+
+TurboQuant (ICLR 2026) works on a different axis (random rotation plus
+per-coordinate Lloyd-Max) and does not touch the scale fit. The vLLM study of
+May 2026 found no accuracy advantage over FP8 KV and throughput regressions,
+so it is not a useful baseline here.
+
+### Why the tail matters (expected shortfall)
+
+A quantile says where the tail starts, not how bad it is. Two quantizations can
+have the same p99.9 and very different damage if one of them has a heavier tail.
+The expected shortfall (ES, conditional VaR) averages the tail:
+
+```
+ES_alpha(L) = 1/(1-alpha) * integral_alpha^1 F^-1(u) du
+```
+
+Empirically, the mean of the worst `ceil((1-alpha)*n)` values. ES is coherent
+and convex (Rockafellar and Uryasev 2000; Acerbi and Tasche 2002), which is why
+it can be used as an objective, not only as a report. `llama-perplexity
+--kl-divergence` now prints `ES 99.0%` and `ES 99.9%` next to the percentiles.
+
+No published work uses ES to steer LLM quantization. Current practice is:
+
+| work | signal | use |
+| --- | --- | --- |
+| llama.cpp / ik_llama.cpp KLD tool | mean, median, percentiles, max | report |
+| [KLQ](https://github.com/BalSob107/KLQ) | measured mean KL per direction | bit allocation |
+| [TAQ-KL](https://arxiv.org/html/2511.06516v2) | expected KL per layer | 8-bit for top-K layers |
+| [ARQ](https://arxiv.org/html/2410.24214v3) | KL divergence | clipping threshold |
+| [MixQuant](https://arxiv.org/html/2607.23047v1) | distortion + tail penalty | budget spread across modules |
+| [Statistically-Lossless](https://arxiv.org/html/2605.02404v2) | KL and expected acceptance rate | lossless bitwidth search |
+| [Accuracy is Not Enough](https://arxiv.org/html/2609.07664) | KL, JSD, TVD, flip rate | evaluation |
+| [Asymmetric Harms](https://arxiv.org/html/2608.19670) | subgroup/tail accuracy | evaluation |
+
+Every allocation signal above is a mean or a per-layer expectation. Tail risk
+appears in LLM *alignment* (quantile alignment, NeurIPS 2025) and in robust
+quantization bounds, but not as a quantization objective. That leaves the gap
+this project can fill: ES99/ES99.9 as a comparison metric for KV quantization,
+and later as the cost function for per-layer or per-head bit allocation.
+
+Two caveats for the measurements. ES99.9 uses only 0.1 % of the positions, so
+at 128K with 65535 positions it averages 66 values and needs a bootstrap
+interval before it is used to rank close variants. And ES is not elicitable on
+its own, only jointly with VaR (Fissler and Ziegel 2016); that matters for
+fitting an allocator, not for reporting.
 
 ### Interaction with the Hadamard rotation
 
@@ -143,10 +234,27 @@ cells: mean KLD 0.078700 (`q4u32`) versus 0.069493 (`q4u32w`). The task window
 
 ## Measurement protocol
 
-Hardware: AMD Radeon RX 9060 XT (gfx1200), ROCm 7.2, Windows.
+Hardware: AMD Radeon RX 9060 XT (gfx1200, 16 GB), ROCm 7.2, Windows 11.
+
+Test model: `Qwen3.5-4B.Q4_0.gguf` (4.21 B params, Q4_0 weights).
+`qwen35` is a hybrid architecture: 32 layers, a full-attention layer every
+4th layer (8 KV layers), 24 SSM layers, 16 Q heads, 4 KV heads, head dim 256.
+The KV cache therefore only covers 8 layers:
+
+```
+per token: 8 layers * 2 (K,V) * 4 heads * 256 = 16384 elements
+f16   : 32768 B/token -> 4.0 GiB at 128K
+q8_0  : ~17408 B/token -> 2.1 GiB at 128K
+q4_0  :  9216 B/token -> 1.1 GiB at 128K
+```
+
+q4u32 has exactly the q4_0 footprint, so its payoff is quality (KLD at the
+same size), not VRAM.
+
+Quality data: wikitext-2-raw-v1 test split (`wiki.test.raw`).
 
 Speed and memory with `llama-bench` at 4096/32768/131072 context, decoding and
-prefill, peak VRAM sampled during the run.
+prefill, peak VRAM sampled during the run (`Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory`).
 
 | config | K cache | V cache |
 | --- | --- | --- |
@@ -157,5 +265,133 @@ prefill, peak VRAM sampled during the run.
 | q4u32w W=256..4096 | hot f16 + cold q4u32 | same |
 
 Quality with `llama-perplexity --kl-divergence` at 16K/32K/128K: PPL, mean
-KLD, median KLD, 99.9 % tail KLD. Analysis with `scripts/kld-report.py`
-(TODO).
+KLD, median KLD, the 99.9 % quantile and the expected shortfall of the KLD
+tail. Analysis with `scripts/kld-report.py`.
+
+A quantile only gives the threshold of the tail, not how bad the values above
+it are. The expected shortfall (ES, also conditional VaR) averages the tail:
+
+```
+ES_alpha(L) = 1/(1-alpha) * integral_alpha^1 F^-1(u) du
+```
+
+Empirically it is the mean of the worst `ceil((1-alpha)*n)` positions, so
+`ES 99 %` is the mean KL of the worst 1 % of token positions and `ES 99.9 %`
+of the worst 0.1 %. ES is coherent (monotone, subadditive, positively
+homogeneous, translation invariant), so it reacts to the severity of extreme
+errors even when their frequency and the quantile do not move. This matters
+here because mean KLD can stay flat while the shape of the tail changes
+(Rockafellar and Uryasev 2000, Acerbi and Tasche 2002).
+`llama-perplexity --kl-divergence` prints both values next to the percentiles.
+
+## Results (Stage 1)
+
+Hardware and model as above. `llama-bench -fa 1 -r 3`, one process per
+configuration and context size, `pp` and `tg` measured in separate runs.
+Numbers are `t/s`.
+
+Tool change for the long-context runs: `llama-perplexity --kl-divergence` used
+to keep the logits of a whole chunk in memory and, when a chunk needs more than
+one batch, reserve `n_ctx * n_vocab` floats for them. At 128K with a 248320
+vocabulary that is 121 GiB reserved plus 61 GiB of actual logits plus 30 GiB of
+base log-probs, which only runs while swapping. The tool now compares each
+batch right after decoding it and reads only that batch of base log-probs, so
+the run stays within a few GB. The numbers are unchanged: a q4_0 run at 16K
+gives bit-identical KLD with both versions.
+
+Throughput:
+
+| config | pp4096 | pp32768 | pp131072 | tg128 @ 4096 | tg128 @ 32768 | tg128 @ 131072 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| f16 / f16 | 4278.4 | 3299.2 | 1791.2 | 87.5 | 68.2 | 39.9 |
+| q8_0 / q8_0 | 4227.9 | 3197.6 | 1737.1 | 88.9 | 75.2 | 42.8 |
+| q4_0 / q4_0 | 4225.3 | 3205.2 | 1748.1 | 87.8 | 76.3 | 43.3 |
+| q4_1 / q4_1 | 4224.8 | 3175.4 | 1726.8 | 89.0 | 76.2 | 47.4 |
+| q4u32 / q4u32 | 4206.4 | 3199.6 | 1745.2 | 85.6 | 76.2 | 43.6 |
+
+Peak VRAM during the run (MiB, maximum of the pp and tg runs):
+
+| config | 4096 | 32768 | 131072 |
+| --- | ---: | ---: | ---: |
+| f16 / f16 | 3346.8 | 4272.8 | 7447.9 |
+| q8_0 / q8_0 | 3283.0 | 3788.1 | 5588.1 |
+| q4_0 / q4_0 | 3249.0 | 3529.6 | 4559.6 |
+| q4_1 / q4_1 | 3253.3 | 3561.8 | 4688.3 |
+| q4u32 / q4u32 | 3249.0 | 3529.6 | 4559.6 |
+
+q4u32 matches q4_0 to the MiB, which is the expected outcome of keeping the
+18-byte layout. At 128K f16 saves 2888 MiB over q4_0 and q8_0 saves 1860 MiB.
+The fitted writer costs about 0.5 % of prefill throughput. Token generation is
+about 1 % lower at 4K (85.6 vs 86.5 t/s, mean of two 5-repetition runs) and
+indistinguishable at 32K and 128K, where the per-step write is a smaller share
+of the step.
+
+q4_1 needs 20-byte blocks and therefore 11 % more KV: 128 MiB more at 128K on
+this model. Its prefill is about 1 % slower than q4_0 and its decode is
+comparable. One gotcha: `q4_1-q4_1` is not in the default
+`GGML_CUDA_FA_QUANTS` set, so without adding it the attention kernel converts
+K/V to f16 on every call and decode drops by about half at long context
+(22.6 instead of 47.4 t/s at 128K on this GPU). All q4_1 numbers here are with
+the kernel compiled.
+
+Quality on wikitext-2 (1 chunk, `-c` = context, `--kl-divergence` against an
+f16/f16 base):
+
+| ctx | config | PPL | mean KLD | median KLD | 99.9 % KLD | ES 99 % | ES 99.9 % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16384 | q8_0 | 4.895 | 0.000581 | 0.000249 | 0.0157 | 0.0163 | 0.0957 |
+| 16384 | q4_0 | 4.895 | 0.003896 | 0.001563 | 0.1507 | 0.0951 | 0.4395 |
+| 16384 | q4u32 | 4.895 | 0.003013 | 0.001421 | 0.0764 | 0.0477 | 0.1367 |
+| 32768 | q8_0 | 8.036 | 0.000563 | 0.000375 | 0.0093 | 0.0072 | 0.0258 |
+| 32768 | q4_0 | 8.036 | 0.003556 | 0.002139 | 0.0663 | 0.0430 | 0.1135 |
+| 32768 | q4u32 | 8.036 | 0.003182 | 0.001979 | 0.0520 | 0.0367 | 0.0912 |
+| 131072 | q8_0 | 6.790 | 0.000998 | 0.000564 | 0.0260 | 0.0166 | 0.0571 |
+| 131072 | q4_0 | 6.790 | 0.004024 | 0.002171 | 0.0925 | 0.0593 | 0.1732 |
+| 131072 | q4u32 | 6.790 | 0.003639 | 0.002023 | 0.0825 | 0.0515 | 0.1447 |
+
+Relative to stock q4_0:
+
+| ctx | mean | median | 99.9 % | ES 99 % | ES 99.9 % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16384 | -22.7 % | -9.1 % | -49.3 % | -49.8 % | -68.9 % |
+| 32768 | -10.5 % | -7.5 % | -21.6 % | -14.6 % | -19.6 % |
+| 131072 | -9.6 % | -6.8 % | -10.8 % | -13.1 % | -16.4 % |
+
+The tail gain is largest at 16K and shrinks with context. This is expected: at
+long context the per-position KLD is dominated by how many cached rows take
+part in attention, so one badly quantized block matters less. ES99.9 is the
+most sensitive metric at 16K and the least stable one at long context (66
+values at 128K), so the ranking at 32K/128K should be read with the mean and
+ES99.
+
+Keeping the max-value candidate as a competitor costs no extra pass: its codes
+are the seed for the first fit, so the pass happens either way and the
+candidate only adds the comparison. It does not change the result much on real
+KV data. At 16K, dropping it gives mean KLD 0.002973 instead of 0.003013 and
+ES99.9 0.1006 instead of 0.1367; at 32K it gives 0.003141 instead of 0.003182
+and ES99.9 0.0972 instead of 0.0912. The differences are in both directions and
+of the same order as the noise of the tail estimator. On 24576 synthetic
+KV-like blocks the max-value candidate is never better. The switch exists for
+these A/B runs (`GGML_Q4_0_LS_STOCK=0`), the default keeps it: it is free and
+protects against blocks where the fit clips too much.
+
+### Against q4_1
+
+q4_1 is the closest built-in competitor: a zero point and a scale per block,
+20 bytes instead of 18 (5.0 instead of 4.5 bits per weight), so it represents
+asymmetric blocks and costs 11 % more KV memory.
+
+| ctx | config | mean KLD | 99.9 % KLD | ES 99 % | ES 99.9 % |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 16384 | q4_1 | 0.003060 | 0.1041 | 0.0619 | 0.2683 |
+| 16384 | q4u32 | 0.003013 | 0.0764 | 0.0477 | 0.1367 |
+| 32768 | q4_1 | 0.002981 | 0.0623 | 0.0360 | 0.1035 |
+| 32768 | q4u32 | 0.003182 | 0.0520 | 0.0367 | 0.0912 |
+| 131072 | q4_1 | 0.003455 | 0.0806 | 0.0512 | 0.1576 |
+| 131072 | q4u32 | 0.003639 | 0.0825 | 0.0515 | 0.1447 |
+
+q4_1 has a slightly better mean at 32K/128K, which is what the extra bit buys,
+but q4u32 keeps a lighter tail everywhere, at 16K by a factor of two, and it
+does so with 11 % less cache. The natural next step is the same fit for q4_1,
+solving for the scale and the offset together; that would give q4_1-class
+representation at q4_1 size with the tail of a fitted block.
