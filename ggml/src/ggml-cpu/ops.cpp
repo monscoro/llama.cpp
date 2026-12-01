@@ -272,6 +272,10 @@ static void quantize_row_q4_0_ls_from_float(const float * x, void * y, int64_t k
     quantize_row_q4_0_ls(x, (block_q4_0 *) y, k);
 }
 
+static void quantize_row_q4_1_fit_from_float(const float * x, void * y, int64_t k) {
+    quantize_row_q4_1_fit(x, (block_q4_1 *) y, k);
+}
+
 template<typename src_t>
 static void ggml_compute_forward_dup_to_q(
         const ggml_compute_params * params,
@@ -299,9 +303,12 @@ static void ggml_compute_forward_dup_to_q(
             nb00 == sizeof(src_t) &&
             ggml_get_type_traits_cpu(dst->type)->from_float) {
         // casting non-quantized types --> intermediate f32 --> quantized
-        const bool q4_0_ls = dst->type == GGML_TYPE_Q4_0 && (dst->flags & GGML_TENSOR_FLAG_Q4_0_LS);
+        const bool q4_0_ls  = dst->type == GGML_TYPE_Q4_0 && (dst->flags & GGML_TENSOR_FLAG_Q4_0_LS);
+        const bool q4_1_fit = dst->type == GGML_TYPE_Q4_1 && (dst->flags & GGML_TENSOR_FLAG_Q4_1_FIT);
         ggml_from_float_t const quantize_row_q =
-            q4_0_ls ? quantize_row_q4_0_ls_from_float : ggml_get_type_traits_cpu(dst->type)->from_float;
+            q4_0_ls ? quantize_row_q4_0_ls_from_float :
+            q4_1_fit ? quantize_row_q4_1_fit_from_float :
+            ggml_get_type_traits_cpu(dst->type)->from_float;
         float * src0_f32 = (float *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
         size_t id = 0;
@@ -5668,9 +5675,12 @@ static void ggml_compute_forward_set_rows_impl(
     const size_t rs = ggml_row_size(src0->type, nc);
 
     ggml_from_float_t const from_float_ref = ggml_get_type_traits_cpu(dst->type)->from_float;
-    const bool q4_0_ls = dst->type == GGML_TYPE_Q4_0 && (dst->flags & GGML_TENSOR_FLAG_Q4_0_LS);
+    const bool q4_0_ls  = dst->type == GGML_TYPE_Q4_0 && (dst->flags & GGML_TENSOR_FLAG_Q4_0_LS);
+    const bool q4_1_fit = dst->type == GGML_TYPE_Q4_1 && (dst->flags & GGML_TENSOR_FLAG_Q4_1_FIT);
     ggml_from_float_t const from_float =
-        q4_0_ls ? quantize_row_q4_0_ls_from_float : from_float_ref;
+        q4_0_ls ? quantize_row_q4_0_ls_from_float :
+        q4_1_fit ? quantize_row_q4_1_fit_from_float :
+        from_float_ref;
 
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {

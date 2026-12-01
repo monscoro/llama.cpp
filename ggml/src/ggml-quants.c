@@ -314,6 +314,152 @@ void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_REST
     }
 }
 
+// Same block layout as q4_1, with the scale and the offset fitted to the block.
+// Quantize, solve (d, m) by least squares on the codes, repeat, and keep the best candidate.
+static float quantize_block_q4_1_fit(const float * xb, float d, float m, uint8_t * qc) {
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+    float sse = 0.0f;
+
+    for (int j = 0; j < QK4_1; j++) {
+        const float v = (xb[j] - m)*id + 0.5f;
+        const int   q = v > 15.0f ? 15 : (v > 0.0f ? (int) v : 0);
+
+        qc[j] = (uint8_t) q;
+
+        const float e = m + d*(float) q - xb[j];
+        sse += e*e;
+    }
+
+    return sse;
+}
+
+// Error of a written block against its source values, using the fp16 scale and offset the reader sees.
+static float block_sse_q4_1(const float * xb, const block_q4_1 * b) {
+    const float d = GGML_FP16_TO_FP32(b->d);
+    const float m = GGML_FP16_TO_FP32(b->m);
+
+    float sse = 0.0f;
+
+    for (int j = 0; j < QK4_1/2; j++) {
+        const float e0 = m + d*((float) (b->qs[j] & 0x0F)) - xb[j];
+        const float e1 = m + d*((float) (b->qs[j] >>   4)) - xb[j + QK4_1/2];
+        sse += e0*e0 + e1*e1;
+    }
+
+    return sse;
+}
+
+// Fitted-step q4_1 writer.
+// The stock block uses the min/max range; here the scale and the offset are fitted to the codes the block receives.
+// The stock block is kept as a candidate, so a block never gets worse than stock q4_1.
+void quantize_row_q4_1_fit_ex(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k, bool keep_stock) {
+    static const int qk = QK4_1;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*qk;
+
+        float min = FLT_MAX;
+        float max = -FLT_MAX;
+
+        for (int j = 0; j < qk; j++) {
+            const float v = xb[j];
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+
+        // the reader uses the fp16 scale and offset, so fit and compare at fp16 precision
+        float d = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16((max - min) / ((1 << 4) - 1)));
+        float m = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(min));
+
+        uint8_t qc[QK4_1];
+        uint8_t qc_best[QK4_1];
+
+        float d_best;
+        float m_best;
+        float sse_best;
+
+        if (keep_stock) {
+            block_q4_1 stock;
+            quantize_row_q4_1_ref(xb, &stock, qk);
+
+            d_best   = GGML_FP16_TO_FP32(stock.d);
+            m_best   = GGML_FP16_TO_FP32(stock.m);
+            sse_best = block_sse_q4_1(xb, &stock);
+
+            for (int j = 0; j < qk/2; ++j) {
+                qc_best[j]        = stock.qs[j] & 0x0F;
+                qc_best[j + qk/2] = stock.qs[j] >>   4;
+            }
+        } else {
+            d_best   = d;
+            m_best   = m;
+            sse_best = quantize_block_q4_1_fit(xb, d, m, qc_best);
+        }
+
+        for (int iter = 0; iter < 4; iter++) {
+            const float sse = quantize_block_q4_1_fit(xb, d, m, qc);
+            if (sse < sse_best) {
+                sse_best = sse;
+                d_best   = d;
+                m_best   = m;
+                memcpy(qc_best, qc, qk);
+            }
+
+            float mq = 0.0f;
+            float mx = 0.0f;
+            for (int j = 0; j < qk; j++) {
+                mq += (float) qc[j];
+                mx += xb[j];
+            }
+            mq /= qk;
+            mx /= qk;
+
+            float cov = 0.0f;
+            float var = 0.0f;
+            for (int j = 0; j < qk; j++) {
+                const float t = (float) qc[j] - mq;
+                cov += t*(xb[j] - mx);
+                var += t*t;
+            }
+
+            if (var <= 0.0f) {
+                break;
+            }
+
+            const float d_ls = cov/var;
+            const float m_ls = mx - d_ls*mq;
+            if (!(d_ls > 0.0f) || d_ls != d_ls || m_ls != m_ls) {
+                break;
+            }
+
+            const float d_next = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(d_ls));
+            const float m_next = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(m_ls));
+            if (d_next == d && m_next == m) {
+                break;
+            }
+
+            d = d_next;
+            m = m_next;
+        }
+
+        y[i].d = GGML_FP32_TO_FP16(d_best);
+        y[i].m = GGML_FP32_TO_FP16(m_best);
+
+        for (int j = 0; j < qk/2; ++j) {
+            y[i].qs[j] = qc_best[j] | (qc_best[j + qk/2] << 4);
+        }
+    }
+}
+
+void quantize_row_q4_1_fit(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q4_1_fit_ex(x, y, k, true);
+}
+
 void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK5_0;
 

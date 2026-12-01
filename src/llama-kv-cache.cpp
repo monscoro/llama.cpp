@@ -1499,8 +1499,13 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 }
 
 static ggml_tensor * mark_q4_ls(ggml_tensor * t, bool enable) {
-    if (enable && t->type == GGML_TYPE_Q4_0) {
+    if (!enable) {
+        return t;
+    }
+    if (t->type == GGML_TYPE_Q4_0) {
         t->flags |= GGML_TENSOR_FLAG_Q4_0_LS;
+    } else if (t->type == GGML_TYPE_Q4_1) {
+        t->flags |= GGML_TENSOR_FLAG_Q4_1_FIT;
     }
     return t;
 }

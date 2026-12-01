@@ -20,7 +20,7 @@ struct llama_memory_params {
     ggml_type type_k;
     ggml_type type_v;
 
-    // quantize the q4_0 KV rows with the fitted-step writer
+    // quantize the q4_0/q4_1 KV rows with the fitted-step writer
     bool kv_q4_ls;
 
     // use full-size SWA cache
@@ -135,7 +135,7 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
-    // select the fitted-step q4_0 writer for the q4_0 KV rows
+    // select the fitted-step writer for the q4_0/q4_1 KV rows
     virtual void set_q4_ls(bool /*enable*/) {}
 
     //

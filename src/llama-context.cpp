@@ -160,7 +160,7 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-// backends with the fitted-step q4_0 KV writer: the CPU and the CUDA one (HIP and MUSA build the same code)
+// backends with the fitted-step KV writer: the CPU and the CUDA one (HIP and MUSA build the same code)
 static bool llama_backend_has_q4_ls_writer(ggml_backend_dev_t dev) {
     if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         return true;
@@ -358,15 +358,19 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
-    if (params.kv_q4_ls && params.type_k != GGML_TYPE_Q4_0 && params.type_v != GGML_TYPE_Q4_0) {
-        LLAMA_LOG_WARN("%s: the q4_0 KV writer is enabled, but neither cache is q4_0\n", __func__);
+    if (params.kv_q4_ls &&
+        params.type_k != GGML_TYPE_Q4_0 && params.type_v != GGML_TYPE_Q4_0 &&
+        params.type_k != GGML_TYPE_Q4_1 && params.type_v != GGML_TYPE_Q4_1) {
+        LLAMA_LOG_WARN("%s: the fitted-step KV writer is enabled, but neither cache is q4_0 or q4_1\n", __func__);
     }
 
-    if (params.kv_q4_ls && (params.type_k == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q4_0)) {
+    if (params.kv_q4_ls &&
+        (params.type_k == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q4_0 ||
+         params.type_k == GGML_TYPE_Q4_1 || params.type_v == GGML_TYPE_Q4_1)) {
         for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
             const ggml_backend_dev_t dev = model.dev_layer(il);
             if (dev && !llama_backend_has_q4_ls_writer(dev)) {
-                LLAMA_LOG_WARN("%s: the fitted q4_0 KV writer is not available on %s, its cache rows use the stock writer\n",
+                LLAMA_LOG_WARN("%s: the fitted-step KV writer is not available on %s, its cache rows use the stock writer\n",
                         __func__, ggml_backend_dev_name(dev));
                 break;
             }
