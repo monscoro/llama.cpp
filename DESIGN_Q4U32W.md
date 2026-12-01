@@ -505,6 +505,89 @@ but it cannot be stored in the 18-byte block and costs 11 % more cache if
 stored, which is exactly q4_1. The interesting version is the joint fit of
 scale and offset for q4_1, not a change to q4_0.
 
+### Fitted q4_1 (q4u1fit)
+
+q4_1 carries an offset, so the same fitted-step writer applies with two
+parameters and no format change: the 20-byte block, the reader and every
+attention kernel stay as they are. The stock writer sets `m = min` and
+`d = (max - min)/15`, so one outlier on each side coarsens the grid for the
+other 30 values.
+
+The writer starts from that pair, rounded to fp16 because that is what the
+reader uses. It quantizes with the pair, scores the true SSE including the
+clipping at 0 and 15, solves `(d, m)` by least squares on the resulting codes,
+rounds to fp16 and repeats. It stops when the pair no longer changes and tries
+at most 4 candidates. The stock block is one of the candidates, so by SSE a
+block never gets worse.
+
+This is the per-block version of the centering the q4_0 writer cannot do. A
+global centering of a row only shifts `m` by the same constant, so the codes,
+the reconstruction and the SSE stay identical: on q4_1 the offset already is
+that centering, only fitted instead of measured once.
+
+Qwen3.5-4B, wikitext-2, one chunk, KLD against f16 KV:
+
+| ctx | cache | mean | 99.9 % | ES 99.9 % |
+| --- | --- | ---: | ---: | ---: |
+| 16K | q4_0 | 0.00390 | 0.151 | 0.439 |
+| 16K | q4u32 | 0.00301 | 0.076 | 0.137 |
+| 16K | q4_1 | 0.00306 | 0.104 | 0.268 |
+| 16K | q4_1 fit | 0.00259 | 0.088 | 0.204 |
+| 32K | q4_0 | 0.00356 | 0.0663 | 0.1135 |
+| 32K | q4u32 | 0.00318 | 0.0520 | 0.0912 |
+| 32K | q4_1 | 0.00298 | 0.0623 | 0.1035 |
+| 32K | q4_1 fit | 0.00252 | 0.0423 | 0.0730 |
+| 64K | q4_0 | 0.00364 | 0.0812 | 0.1376 |
+| 64K | q4u32 | 0.00334 | 0.0649 | 0.1101 |
+| 64K | q4_1 | 0.00315 | 0.0594 | 0.1130 |
+| 64K | q4_1 fit | 0.00280 | 0.0557 | 0.1192 |
+| 128K | q4_0 | 0.00402 | 0.0925 | 0.1732 |
+| 128K | q4u32 | 0.00364 | 0.0825 | 0.1447 |
+| 128K | q4_1 | 0.00346 | 0.0806 | 0.1576 |
+| 128K | q4_1 fit | 0.00303 | 0.0726 | 0.1439 |
+
+Ministral 3 8B, dense, 34 layers:
+
+| ctx | cache | mean | 99.9 % | ES 99.9 % |
+| --- | --- | ---: | ---: | ---: |
+| 32K | q4_0 | 0.00515 | 0.1549 | 0.367 |
+| 32K | q4u32 | 0.00455 | 0.1082 | 0.248 |
+| 32K | q4_1 | 0.00418 | 0.0916 | 0.204 |
+| 32K | q4_1 fit | 0.00372 | 0.1076 | 0.160 |
+| 64K | q4_0 | 0.00587 | 0.1359 | 0.3142 |
+| 64K | q4u32 | 0.00528 | 0.1125 | 0.2259 |
+| 64K | q4_1 | 0.00545 | 0.1428 | 0.4505 |
+| 64K | q4_1 fit | 0.00452 | 0.0901 | 0.2870 |
+
+At 128K on the hybrid the fit leads on the mean and the 99.9 % quantile, and
+is level with q4u32 on ES 99.9 %. q4u32 keeps the lighter extreme tail at 16K
+on the hybrid and at 64K on the dense model, at 4.5 bits and with no second
+parameter.
+
+#### Iteration cap (negative result)
+
+Raising the cap from 4 to 8 lowers the block SSE further, 35.68 % instead of
+32.57 % below stock on the synthetic blocks, and 16 passes add 0.09 points to
+that, because the extra candidates only extend the minimum. The KLD does not
+follow:
+
+| model | ctx | mean, 4 -> 8 | 99.9 %, 4 -> 8 | ES 99.9 %, 4 -> 8 |
+| --- | --- | --- | --- | --- |
+| Qwen | 16K | 0.002594 -> 0.002569 | 0.0882 -> 0.1138 | 0.2039 -> 0.2099 |
+| Qwen | 32K | 0.002522 -> 0.002540 | 0.0423 -> 0.0414 | 0.0730 -> 0.0944 |
+| Qwen | 64K | 0.002804 -> 0.002733 | 0.0557 -> 0.0490 | 0.1192 -> 0.0773 |
+| Qwen | 128K | 0.003028 -> 0.002998 | 0.0726 -> 0.0720 | 0.1439 -> 0.1432 |
+| Ministral | 32K | 0.003718 -> 0.003557 | 0.1076 -> 0.0952 | 0.1604 -> 0.1582 |
+| Ministral | 64K | 0.004524 -> 0.004569 | 0.0901 -> 0.1000 | 0.2870 -> 0.3543 |
+
+The mean moves between -4.3 % and +0.7 %, the 99.9 % quantile between -12 %
+and +11 %, and ES 99.9 % between -35 % and +29 %. The writer minimizes a
+per-block L2 error, while the output depends on the dot products with the
+queries, so a smaller block error is not a guarantee for every attention
+position. The extreme tail is also estimated from 16 to 64 positions per run,
+which is why it moves the most. The op costs 36.4 us instead of 23.9 us per
+4096 x 256 rows. The cap stays at 4.
+
 ### Channel centering (investigated, not pursued)
 
 A static per-(head, channel) offset on K is exact and free:
