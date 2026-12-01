@@ -2802,10 +2802,11 @@ struct test_set_rows : public test_case {
     const std::array<int, 2> nr23; // broadcast only dims 2 and 3
     const int r; // rows to set
     const bool v; // view (non-contiguous src1)
-    const bool q4_0_ls; // select the fitted-step q4_0 writer
+    const bool q4_0_ls;  // select the fitted-step q4_0 writer
+    const bool q4_1_fit; // select the fitted-step q4_1 writer
 
     std::string vars() override {
-        return VARS_TO_STR8(type_src, type_dst, type_idx, ne, nr23, r, v, q4_0_ls);
+        return VARS_TO_STR9(type_src, type_dst, type_idx, ne, nr23, r, v, q4_0_ls, q4_1_fit);
     }
 
     test_set_rows(ggml_type type_src,
@@ -2813,8 +2814,8 @@ struct test_set_rows : public test_case {
             ggml_type type_idx,
             std::array<int64_t, 4> ne,
             std::array<int, 2> nr23,
-            int r, bool v = false, bool q4_0_ls = false)
-        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v), q4_0_ls(q4_0_ls) {}
+            int r, bool v = false, bool q4_0_ls = false, bool q4_1_fit = false)
+        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v), q4_0_ls(q4_0_ls), q4_1_fit(q4_1_fit) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], ne[2]*nr23[0], ne[3]*nr23[1]);
@@ -2838,6 +2839,10 @@ struct test_set_rows : public test_case {
         if (q4_0_ls) {
             GGML_ASSERT(type_dst == GGML_TYPE_Q4_0);
             out->flags |= GGML_TENSOR_FLAG_Q4_0_LS;
+        }
+        if (q4_1_fit) {
+            GGML_ASSERT(type_dst == GGML_TYPE_Q4_1);
+            out->flags |= GGML_TENSOR_FLAG_Q4_1_FIT;
         }
 
         return out;
@@ -2905,7 +2910,7 @@ struct test_set_rows : public test_case {
     }
 
     bool supported_on(ggml_backend_t backend) override {
-        if (!q4_0_ls) {
+        if (!q4_0_ls && !q4_1_fit) {
             return true;
         }
 
@@ -13140,6 +13145,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_set_rows(src_type, GGML_TYPE_Q4_0, GGML_TYPE_I64, { 256, 11, 1, 2 }, { 2, 3, }, 7, v, true));
         }
     }
+    // fitted-step q4_1 writer
+    for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_set_rows(src_type, GGML_TYPE_Q4_1, GGML_TYPE_I64, { 256, 11, 1, 2 }, { 2, 3, }, 7, v, false, true));
+        }
+    }
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -17504,6 +17515,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (bool q4_0_ls : {false, true}) {
         test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64,
             {4096, 256, 1, 1}, {1, 1}, 256, false, q4_0_ls));
+    }
+    // q4_1 KV row writes: stock min/max range vs the fitted-step writer
+    for (bool q4_1_fit : {false, true}) {
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_1, GGML_TYPE_I64,
+            {4096, 256, 1, 1}, {1, 1}, 256, false, false, q4_1_fit));
     }
 
 
