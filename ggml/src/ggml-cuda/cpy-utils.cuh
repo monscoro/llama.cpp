@@ -43,6 +43,62 @@ static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, blo
     }
 }
 
+// Same block layout as q4_0, with the scale fitted to the block by one least-squares pass.
+static __device__ void quantize_f32_q4_0_ls_block(const float * __restrict__ x, block_q4_0 * __restrict__ y) {
+    float amax = 0.0f;
+    float mval = 0.0f;
+
+    for (int j = 0; j < QK4_0; ++j) {
+        const float v = x[j];
+        const float a = fabsf(v);
+        if (a > amax || (a == amax && v > mval)) {
+            amax = a;
+            mval = v;
+        }
+    }
+
+    float d = mval / -8.0f;
+
+    uint8_t qc[QK4_0];
+
+    // second pass re-quantizes with the fitted scale
+    for (int pass = 0; pass < 2; ++pass) {
+        const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+        float num = 0.0f;
+        float den = 0.0f;
+
+        for (int j = 0; j < QK4_0; ++j) {
+            const float v = x[j]*id + 8.5f;
+            const int   q = v > 15.0f ? 15 : (v > 0.0f ? __float2int_rz(v) : 0);
+
+            qc[j] = (uint8_t) q;
+
+            const float l = (float) q - 8.0f;
+            num += l * x[j];
+            den += l * l;
+        }
+
+        if (pass == 1 || den <= 0.0f) {
+            break;
+        }
+
+        const float d_ls = num / den;
+        // d_ls == d_ls rejects NaN blocks
+        if (d_ls != 0.0f && d_ls == d_ls && (d_ls < 0.0f) == (d < 0.0f)) {
+            d = d_ls;
+        } else {
+            break;
+        }
+    }
+
+    y->d = d;
+
+    for (int j = 0; j < QK4_0/2; ++j) {
+        y->qs[j] = qc[j] | (qc[j + QK4_0/2] << 4);
+    }
+}
+
 static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, block_q4_1 * __restrict__ y) {
     float vmin = FLT_MAX;
     float vmax = -FLT_MAX;
@@ -189,6 +245,10 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_q4_0_ls(const char * cxi, char * cdsti) {
+    quantize_f32_q4_0_ls_block((const float *)cxi, (block_q4_0 *)cdsti);
 }
 
 static __device__ void cpy_blck_f32_q4_1(const char * cxi, char * cdsti) {

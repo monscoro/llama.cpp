@@ -144,6 +144,74 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
     }
 }
 
+// Same block layout as q4_0, but the scale is fitted to the block: one least-squares pass
+// refits the max-value scale to the codes it produced. No zero point, no extra bytes.
+void quantize_row_q4_0_ls(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK4_0;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*qk;
+
+        // signed value with the largest magnitude, ties go to the larger value
+        float amax = 0.0f;
+        float mval = 0.0f;
+
+        for (int j = 0; j < qk; j++) {
+            const float v = xb[j];
+            const float a = fabsf(v);
+            if (a > amax || (a == amax && v > mval)) {
+                amax = a;
+                mval = v;
+            }
+        }
+
+        float d = mval / -8.0f;
+
+        uint8_t qc[QK4_0];
+
+        // second pass re-quantizes with the fitted scale
+        for (int pass = 0; pass < 2; pass++) {
+            const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+            float num = 0.0f;
+            float den = 0.0f;
+
+            for (int j = 0; j < qk; j++) {
+                const float v = xb[j]*id + 8.5f;
+                const int   q = v > 15.0f ? 15 : (v > 0.0f ? (int) v : 0);
+
+                qc[j] = (uint8_t) q;
+
+                const float l = (float) q - 8.0f;
+                num += l * xb[j];
+                den += l * l;
+            }
+
+            if (pass == 1 || den <= 0.0f) {
+                break;
+            }
+
+            const float d_ls = num / den;
+            // d_ls == d_ls rejects NaN blocks
+            if (d_ls != 0.0f && d_ls == d_ls && (d_ls < 0.0f) == (d < 0.0f)) {
+                d = d_ls;
+            } else {
+                break;
+            }
+        }
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        for (int j = 0; j < qk/2; ++j) {
+            y[i].qs[j] = qc[j] | (qc[j + qk/2] << 4);
+        }
+    }
+}
+
 void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k) {
     const int qk = QK4_1;
 
