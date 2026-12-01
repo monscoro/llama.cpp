@@ -504,3 +504,38 @@ So a mean term would add more SSE gain (5.5 %) than the refit itself (3.85 %),
 but it cannot be stored in the 18-byte block and costs 11 % more cache if
 stored, which is exactly q4_1. The interesting version is the joint fit of
 scale and offset for q4_1, not a change to q4_0.
+
+### Channel centering (investigated, not pursued)
+
+A static per-(head, channel) offset on K is exact and free:
+`q.(k - m) = q.k - q.m`, and the second term is constant for a given query, so
+the softmax does not see it. No add-back, no format change. V is different:
+the attention weights sum to one, so the offset must be added back to the
+attention output after the inverse rotation. A single global scalar does not
+help, because the per-layer mean of the channel means is close to zero; the
+energy is in the channel-specific part.
+
+The FWHT adds no numerical bias, it is orthonormal. It does not remove the mean
+either, it only distributes it: Strata measured a median `|mean|/sd` of 0.2673
+before and 0.2825 after the rotation, while the excess kurtosis fell from
+0.2220 to 0.1295.
+
+Strata implemented this (subtract before the rotation, add `m_V` back on the
+output) and measured -1.9 dB block SSE at the anchor and -2.6 dB with their
+Lloyd codec, plus +0.00321 nats end to end at 4K (t = 2.04). At 128K with the
+window format the mean stayed flat (0.069493 -> 0.069453) and the 99th
+percentile got slightly worse (1.983749 -> 2.018592), so the pre-registered gate
+(at least 5 % tail gain, no mean regression) failed and centering was left out.
+
+UltraQuant's global constant `c = 0.156` is not a centering offset: it is the
+scale constant of the E2M1 grid (MXFP4 with UE8M0 exponents). On the q4 grid
+the power-of-two snap costs 1.81 dB in Strata's measurement and the grid's own
+value is 0.125, so that mechanism belongs to the scaled-MFMA hardware and does
+not transfer.
+
+Conclusion: sound in theory and free on the score path, but the measured
+long-context tail gain is negative on the one codec where it was tried, and the
+expected end-to-end gain at our 32K level is small compared with the tail noise.
+Not pursued for Stage 1. A K-only implementation would need a calibration table
+per model, a graph subtraction before the rotation, and a consistent K-shift
+path.
