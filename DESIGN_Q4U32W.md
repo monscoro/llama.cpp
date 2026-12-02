@@ -622,3 +622,67 @@ expected end-to-end gain at our 32K level is small compared with the tail noise.
 Not pursued for Stage 1. A K-only implementation would need a calibration table
 per model, a graph subtraction before the rotation, and a consistent K-shift
 path.
+
+## Further knobs
+
+The writer itself is at its ceiling: for a fixed code assignment the least
+squares solve is exact, and extra passes only move the block SSE while the KLD
+stays flat (see the iteration cap above). Anything that helps from here needs a
+different codebook, a different bit allocation or a different basis.
+
+### q5_1 fit (layout-compatible)
+
+q5_1 is 24 bytes per 32 values (0.75 bytes per element) with a scale and an
+offset, so the same two-parameter fit applies with 5-bit codes. Almost
+everything already exists: `quantize_row_q5_1_ref`, a block_q5_1 branch in the
+CUDA set_rows and cpy writers, and q5_1 in the FA type list. Only the fitted
+block writer, one tensor flag and one compile entry are new. It would fill the
+gap between q4_1 fit (0.625) and q8_0 (1.0625), and by the q4_1 result the
+stock min/max range should be its weakest point too. The cost is one more flag
+and one more type pair, which is what upstream is most likely to push back on.
+
+### Asymmetric K and V
+
+Mixed flash attention pairs are a compile-time setting
+(`GGML_CUDA_FA_QUANTS=q8_0-q4_1;...`), after that the comparison is a CLI run.
+Two runs answer the question: K at q8_0 with V at q4_1 fit (0.84 bytes per
+element) and the reverse. That shows whether the bits belong on K, where they
+shape the logits, or on V, where they shape the weighted sum. TurboQuant+ also
+treats K and V differently, so a mixed result would not be surprising.
+
+### Rotation width for K
+
+`src/llama-kv-cache.cpp` rotates K with the largest power of two that divides
+the head dimension (256 on the hybrid, 128 on the dense model) and V with 64,
+and carries an upstream TODO asking whether the smallest matrix is also better
+for K. The fit changes the within-block statistics, so the interaction is worth
+one measurement. It is a runtime knob, no kernel work, and a smaller rotation
+is also cheaper.
+
+### Non-uniform codebook
+
+After the Hadamard rotation the coordinates are close to Gaussian, so a uniform
+16-level grid spends levels on the tails that the bulk never uses. The recent
+literature points the same way: SAW-INT4 finds token-wise INT4 plus
+block-diagonal Hadamard to be the accuracy/complexity sweet spot, KVarN and
+TurboQuant derive the codebook from the post-rotation distribution, and
+TurboQuant+ drops QJL as not paying for itself. In this tree iq4_nl already
+carries a non-uniform 16-level grid in the same 18-byte block, but the CUDA
+flash attention dispatch only lists f16, bf16, f32, q4_0, q4_1, q5_0, q5_1,
+q8_0 and f8_e4m3, so using it for KV means new kernels or an extended type
+list. New KV types have been proposed and closed before (TurboQuant 2-bit and
+3-bit, E8 lattice, FP4 E2M1), and a half-quadratic solver on the q4_1 layout
+was closed as not worth it, so this is a large change with a low chance of
+landing.
+
+### What not to spend time on
+
+- Weighted least squares, or more fit passes: the rotation already makes the
+  error isotropic, so block L2 is close to the right objective, and the cap
+  experiment shows no KLD gain.
+- Row-wise centering: a no-op for q4_1, and measured negative for q4_0 at long
+  context on the one codec where it was tried.
+- QJL-style residual correction: TurboQuant+ measured no accuracy benefit.
+- Per-channel scales (KIVI, KVarN): they need metadata outside the 18/20-byte
+  block, so the reader and every attention kernel change. That is a format
+  project, not a writer project.
