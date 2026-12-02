@@ -301,6 +301,7 @@ llama_kv_cache::llama_kv_cache(
         // two knobs turn the same thing off: the environment variable, for the whole process, and
         //   the model setting, for the contexts of one model - see llama_model_set_attn_rot
         const char * env_rot_disable = getenv("LLAMA_ATTN_ROT_DISABLE");
+        const char * env_rot_k       = getenv("LLAMA_ATTN_ROT_K");
 
         const bool attn_rot_disable = !model.attn_rot || (env_rot_disable != nullptr && atoi(env_rot_disable) != 0);
         if (attn_rot_disable) {
@@ -332,6 +333,16 @@ llama_kv_cache::llama_kv_cache(
             // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
             while (n_embd_head_k_all % (2*n_rot_k) == 0) {
                 n_rot_k *= 2;
+            }
+
+            // LLAMA_ATTN_ROT_K pins the width; it must be a power of two of at least 64 that divides the head dimension
+            if (env_rot_k != nullptr && atoi(env_rot_k) > 0) {
+                const uint32_t w = (uint32_t) atoi(env_rot_k);
+                if (w < 64 || (w & (w - 1)) != 0 || n_embd_head_k_all % w != 0) {
+                    LLAMA_LOG_WARN("%s: LLAMA_ATTN_ROT_K=%s does not fit %d, using n_rot_k = %u\n", __func__, env_rot_k, n_embd_head_k_all, n_rot_k);
+                } else {
+                    n_rot_k = w;
+                }
             }
         }
         if (attn_rot_v) {
