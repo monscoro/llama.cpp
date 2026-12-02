@@ -623,6 +623,33 @@ Not pursued for Stage 1. A K-only implementation would need a calibration table
 per model, a graph subtraction before the rotation, and a consistent K-shift
 path.
 
+## Why the Strata ladder differs
+
+Strata's 128K numbers (131,060 positions, forced-token KL against their fp16
+path) sit on a different ladder than ours:
+
+| cache | Strata 128K mean KL | our 128K mean KLD (Qwen) |
+| --- | ---: | ---: |
+| int8 / q8_0 | 0.06419 | 0.00100 |
+| q4u32, plain grid | 0.078700 (+23 %) | 0.00364 (+264 %) |
+| q4u32w, exact-cell window | 0.06949 (+8 %) | not available |
+
+Three things explain it. Their int8 is 64 times above ours, so "q4 close to
+int8" there means two degraded states are close; here both are below 0.005,
+where the difference is hard to notice in generation. Their 128K default is
+not plain q4: the exact-cell window keeps the 256 recent and the 64 sink cells
+of each QSA layer in fp16 (5.29 bits per cell), which is what moves +23 % to
++8 %. That is our Stage 2, which upstream cannot take yet. And their harness
+compares the whole engine path against their fp16 path on their own text set,
+ours compares only the cache type with identical kernels on wikitext-2.
+
+Structurally a plain 4-bit grid cannot reach int8 in the mean: after the
+rotation one block has 16 levels over the value range against 256, so about
+16 times the amplitude error per value. Attention averaging compresses that
+to the measured 3x, but not to 1x. Two side notes from our own data: the gap
+narrows with the context (4.5x at 16K to 3.0x at 128K on the hybrid), and on
+the dense model at 64K q4u32 matches int8 in ES 99.9 % (0.226 against 0.229).
+
 ## Further knobs
 
 The writer itself is at its ceiling: for a fixed code assignment the least
@@ -647,8 +674,9 @@ Mixed flash attention pairs are a compile-time setting
 (`GGML_CUDA_FA_QUANTS=q8_0-q4_1;...`), after that the comparison is a CLI run.
 Two runs answer the question: K at q8_0 with V at q4_1 fit (0.84 bytes per
 element) and the reverse. That shows whether the bits belong on K, where they
-shape the logits, or on V, where they shape the weighted sum. TurboQuant+ also
-treats K and V differently, so a mixed result would not be surprising.
+shape the logits, or on V, where they shape the weighted sum. Strata ships
+`k8v4` (int8 K plus 4-bit V, 816 B per cell) as a product option, so the
+asymmetric allocation is already in production elsewhere.
 
 ### Rotation width for K
 
